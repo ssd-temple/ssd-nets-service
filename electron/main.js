@@ -1,4 +1,4 @@
-const { app, BrowserWindow, dialog, ipcMain, session } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, session, shell } = require('electron');
 const path = require('path');
 const { execFile, spawn } = require('child_process');
 const http = require('http');
@@ -41,6 +41,55 @@ function logUpdateFlow(message) {
   } catch (err) {
     // best effort — logging must never be why an update fails
   }
+}
+
+// ── Service startup diagnostics (v1.0.18) ───────────────────────────────────
+// A client PC showed "Service startup failed: Service did not start within
+// timeout" with nothing recorded about WHY (antivirus scanning the freshly
+// written files, a port held by something else, a crash...). Everything about
+// launching the background service is now written to this persistent log so a
+// support request can simply ask for it. It sits next to the service's own
+// logs (%LOCALAPPDATA%\KioskService\logs) and falls back to the app data folder.
+//
+// 45s was too short on a PC where antivirus scans each of the ~46 files the
+// service self-extracts on first run (see source/nativeAddonSetup.js) — the
+// service was healthy, just slow. 120s covers that; a Retry prompt (below)
+// covers anything slower.
+const SERVICE_START_TIMEOUT_MS = Number(process.env.KIOSK_SERVICE_START_TIMEOUT_MS) || 120000;
+let serviceOutputTail = [];
+let lastServiceExit = null;
+
+function getStartupLogPath() {
+  const candidates = [
+    process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'KioskService', 'logs') : null,
+    app.getPath('userData'),
+  ].filter(Boolean);
+  for (const dir of candidates) {
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+      return path.join(dir, 'app-startup.log');
+    } catch (err) {
+      // try the next location
+    }
+  }
+  return path.join(app.getPath('temp'), 'app-startup.log');
+}
+const STARTUP_LOG_PATH = getStartupLogPath();
+
+function logStartup(message) {
+  try {
+    fs.appendFileSync(STARTUP_LOG_PATH, `[${new Date().toISOString()}] ${message}\n`, 'utf8');
+  } catch (err) {
+    // best effort — logging must never be why startup fails
+  }
+}
+
+function rememberServiceOutput(kind, data) {
+  String(data).split(/\r?\n/).map((l) => l.trim()).filter(Boolean).forEach((line) => {
+    serviceOutputTail.push(`${kind}: ${line}`);
+    logStartup(`[service ${kind}] ${line}`);
+  });
+  if (serviceOutputTail.length > 15) serviceOutputTail = serviceOutputTail.slice(-15);
 }
 
 // If will-download never fires (e.g. the request to the local proxy fails
@@ -411,6 +460,16 @@ function startServiceProcess() {
     const serviceInfo = getServiceEntryPoint();
 
     console.log('Starting kiosk service with:', serviceInfo);
+    logStartup(`Starting service v${getExpectedServiceVersion()}: command=${serviceInfo.command} exists=${fs.existsSync(serviceInfo.command)} port=${servicePort}`);
+
+    // A previous attempt's service process may still be alive, just slow
+    // (antivirus scanning its files). Starting a second one would fight the
+    // first over the port — keep waiting on the one that is already running.
+    if (serviceProcess && serviceProcess.exitCode === null && !serviceProcess.killed) {
+      logStartup('Service process from the previous attempt is still running - waiting for it instead of starting another.');
+      waitForServiceReady(SERVICE_START_TIMEOUT_MS).then(resolve).catch(reject);
+      return;
+    }
 
     // Reuse an existing service only when it is the same version bundled with
     // this desktop application. A legacy service must not make a newly
@@ -454,20 +513,27 @@ function startServiceProcess() {
         console.log('Service stderr:', stderr);
       });
 
+      serviceOutputTail = [];
+      lastServiceExit = null;
       serviceProcess.stdout.on('data', (data) => {
         console.log(`[Service] ${data.toString().trim()}`);
+        rememberServiceOutput('out', data);
       });
 
       serviceProcess.stderr.on('data', (data) => {
         console.error(`[Service] ${data.toString().trim()}`);
+        rememberServiceOutput('err', data);
       });
 
       serviceProcess.on('error', (err) => {
+        logStartup(`Service process error: ${err && err.message}`);
         reject(err);
       });
 
       serviceProcess.on('exit', (code, signal) => {
         console.log(`Service process exited with code=${code} signal=${signal}`);
+        logStartup(`Service process exited: code=${code} signal=${signal} (isQuitting=${isQuitting})`);
+        lastServiceExit = { code, signal };
         serviceProcess = null;
         if (!isQuitting) {
           handleUnexpectedServiceExit();
@@ -480,9 +546,16 @@ function startServiceProcess() {
       // non-blocking but still competing for the same network stack
       // that may not be up yet) can all push a legitimately-successful
       // startup past what a warm launch needs.
-      waitForServiceReady(45000)
-        .then(resolve)
-        .catch(reject);
+      const waitStartedAt = Date.now();
+      waitForServiceReady(SERVICE_START_TIMEOUT_MS)
+        .then(() => {
+          logStartup(`Service ready after ${Date.now() - waitStartedAt}ms.`);
+          resolve();
+        })
+        .catch((err) => {
+          logStartup(`Service not ready after ${Date.now() - waitStartedAt}ms: ${err && err.message}`);
+          reject(err);
+        });
     }).catch(reject);
   });
 }
@@ -826,13 +899,94 @@ function startAutoUpdateChecks() {
   autoUpdateCheckTimer = setInterval(runAutoUpdateCheck, AUTO_UPDATE_CHECK_INTERVAL_MS);
 }
 
+// Small "starting" window shown while the background service boots. Without it
+// nothing is visible for up to SERVICE_START_TIMEOUT_MS on a slow first start,
+// which looks like the app didn't open and invites double-launching it. It is
+// only closed AFTER the real window exists (closing the last window would fire
+// window-all-closed and quit the app).
+function createStartupSplash() {
+  const splash = new BrowserWindow({
+    width: 460,
+    height: 190,
+    frame: false,
+    resizable: false,
+    alwaysOnTop: true,
+    show: true,
+    backgroundColor: '#ffffff',
+    webPreferences: { contextIsolation: true },
+  });
+  const html = '<body style="margin:0;font-family:Segoe UI,Arial,sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;height:100vh;color:#333;border:2px solid #7a1020;box-sizing:border-box">'
+    + '<div style="font-size:19px;font-weight:600;color:#7a1020">NETS and Printer Service</div>'
+    + '<div id="m" style="margin-top:14px;font-size:14px">Starting the payment and printing service...</div>'
+    + '<div style="margin-top:8px;font-size:12px;color:#777;text-align:center;padding:0 24px">The first start after an install or update can take up to 2 minutes. Please wait.</div>'
+    + '</body>';
+  splash.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
+  return splash;
+}
+
+function setSplashMessage(splash, message) {
+  if (!splash || splash.isDestroyed()) return;
+  splash.webContents
+    .executeJavaScript(`document.getElementById('m').textContent = ${JSON.stringify(message)}`)
+    .catch(() => {});
+}
+
+function describeStartupFailure(err) {
+  const lines = [`Reason: ${err && err.message ? err.message : err}`];
+  if (lastServiceExit) lines.push(`The service exited (code ${lastServiceExit.code}${lastServiceExit.signal ? `, signal ${lastServiceExit.signal}` : ''}).`);
+  if (serviceOutputTail.length > 0) lines.push('', 'Last service output:', ...serviceOutputTail.slice(-6));
+  lines.push('', `Details are saved in: ${STARTUP_LOG_PATH}`);
+  return lines.join('\n');
+}
+
 app.whenReady().then(async () => {
+  logStartup(`==== App start v${app.getVersion()} (exe=${app.getPath('exe')}) ====`);
+  let splash = null;
   try {
     ensureAutoLaunchOnLogin();
-    await startServiceProcess();
+    splash = createStartupSplash();
+
+    // Starting can legitimately be slow (antivirus scanning freshly installed
+    // files). Instead of failing once and quitting, offer Retry: the service
+    // process that is still booting is reused, so a slow-but-healthy start
+    // simply completes on the next wait.
+    for (;;) {
+      try {
+        await startServiceProcess();
+        break;
+      } catch (err) {
+        console.error('Service startup failed:', err);
+        logStartup(`Startup failed: ${err && err.message}`);
+        const choice = await dialog.showMessageBox(splash && !splash.isDestroyed() ? splash : undefined, {
+          type: 'error',
+          title: 'Service startup failed',
+          message: 'The payment and printing service did not start in time.',
+          detail: `${describeStartupFailure(err)}\n\nThis is often antivirus scanning newly installed files. Retry usually works; if it keeps happening, add the NETS and Printer Service folder to the antivirus exclusions and send us the log file.`,
+          buttons: ['Retry', 'Open log folder', 'Quit'],
+          defaultId: 0,
+          cancelId: 2,
+          noLink: true,
+        });
+        if (choice.response === 2) {
+          isQuitting = true;
+          stopServiceProcess();
+          app.quit();
+          return;
+        }
+        if (choice.response === 1) {
+          shell.showItemInFolder(STARTUP_LOG_PATH);
+          // Reopen the question so the log can be read without losing Retry.
+          continue;
+        }
+        setSplashMessage(splash, 'Trying again...');
+      }
+    }
+
     createWindow();
+    if (splash && !splash.isDestroyed()) splash.close();
     startAutoUpdateChecks();
   } catch (err) {
+    logStartup(`Unexpected startup error: ${err && err.stack || err}`);
     dialog.showErrorBox('Service startup failed', `Failed to start kiosk service: ${err.message}`);
     app.quit();
   }
