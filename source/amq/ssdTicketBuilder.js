@@ -26,6 +26,40 @@ function formatSessionText(line) {
   return line.session ? `${date} (${SESSION_LABEL[line.session] || line.session})` : date;
 }
 
+// "2026-10-28T..." or a Date object -> "28/10/2026". Empty string on bad input.
+function formatSlotDate(value) {
+  if (!value) return '';
+  const s = value instanceof Date ? value.toISOString() : String(value);
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(s);
+  return m ? `${m[3]}/${m[2]}/${m[1]}` : '';
+}
+
+// "13:05" -> "1:05 PM", "09:00" -> "9:00 AM". Empty string on bad input.
+function formatHHMM(value) {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(String(value || ''));
+  if (!m) return '';
+  let h = Number(m[1]);
+  const min = m[2];
+  const period = h < 12 ? 'AM' : 'PM';
+  h = h % 12 || 12;
+  return `${h}:${min} ${period}`;
+}
+
+// Builds the slot detail line for an event booking: "Fire Walking Festival · 22/12/2026 · 10:00 PM – 11:00 PM".
+// Omits any part that is missing/empty.
+function formatSlotText(eventSlot) {
+  if (!eventSlot) return '';
+  const parts = [];
+  if (eventSlot.slotName) parts.push(eventSlot.slotName);
+  const d = formatSlotDate(eventSlot.date);
+  if (d) parts.push(d);
+  const start = formatHHMM(eventSlot.startTime);
+  const end   = formatHHMM(eventSlot.endTime);
+  if (start && end) parts.push(`${start} \u2013 ${end}`);
+  else if (start)   parts.push(start);
+  return parts.join(' \u00b7 ');
+}
+
 // One booking line fanned out over several deities arrives as one ticket line
 // per deity (each with a share of the qty/amount). Same service + session +
 // devotees = one printed row: qty/amount summed back, deities listed under it.
@@ -33,7 +67,7 @@ function mergeSameService(items) {
   const merged = [];
   const byKey = new Map();
   for (const item of items) {
-    const key = JSON.stringify([item.name, item.sessionText || '', item.imageUrl || '', item.devotees]);
+    const key = JSON.stringify([item.name, item.sessionText || '', item.slotText || '', item.imageUrl || '', item.devotees]);
     const existing = byKey.get(key);
     if (!existing) {
       const first = { ...item, deityTamilNames: item.deityTamilName ? [item.deityTamilName] : [], _cents: Math.round(Number(item.total) * 100) };
@@ -118,7 +152,14 @@ function buildReceiptsFromTicketGroups(ticketData, options = {}) {
         ...(typeof line.imageUrl === 'string' && line.imageUrl.trim() ? { imageUrl: line.imageUrl.trim() } : {}),
         // "28/10/2026 (Morning)" — only present when the line has a session
         // date; otherwise the ticket prints no "Session Date" line for it.
-        ...(formatSessionText(line) ? { sessionText: formatSessionText(line) } : {}),
+        // Suppressed for event lines: the slot text below already shows the
+        // date, so printing both would be redundant.
+        ...(!line.eventSlot && formatSessionText(line) ? { sessionText: formatSessionText(line) } : {}),
+        // Event lines only — slot name, date and time window (e.g.
+        // "Fire Walking Festival · 22/12/2026 · 10:00 PM – 11:00 PM").
+        // Only present when the line has an eventSlot; non-event lines never
+        // carry this field, so the ticket layout omits the line for them.
+        ...(line.eventSlot ? { slotText: formatSlotText(line.eventSlot) } : {}),
         quantity: line.quantity,
         total: Number(line.lineTotal || 0).toFixed(2),
         devotees: (line.devotees || []).map((d) => ({ name: d.name, nakshatra: d.nakshatra })),

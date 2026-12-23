@@ -106,7 +106,7 @@ class ReceiptImageGenerator {
     /**
      * Generates a PNG for a single receipt
      */
-    async generate(receipt) {
+    async generate(receipt, prerenderedCanvas) {
         if (canvasLoadError) {
             // This is a record-keeping image only (see amq/printService.js,
             // which already wraps this call in try/catch) — the actual
@@ -118,7 +118,7 @@ class ReceiptImageGenerator {
         // Item/Qty/AMT layout) — see ticketLayout.js. The legacy drawing below
         // only runs if that render fails.
         try {
-            const layoutCanvas = await renderTicketCanvas(receipt);
+            const layoutCanvas = prerenderedCanvas || await renderTicketCanvas(receipt);
             if (layoutCanvas) {
                 const outPath = path.join(IMAGES_DIR, `full_receipt_${Date.now()}.png`);
                 fs.writeFileSync(outPath, layoutCanvas.toBuffer('image/png'));

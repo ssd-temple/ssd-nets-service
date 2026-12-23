@@ -360,10 +360,14 @@ class PrintService {
             ? data.receipts
             : (data.receiptId && data.items ? [data] : []);
         const ticketRasters = new Map();
+        const ticketCanvases = new Map();
         for (const r of receiptList) {
             try {
                 const canvas = await renderTicketCanvas(r);
-                if (canvas) ticketRasters.set(r, ESCPOSBuilder.canvasToRaster(canvas));
+                if (canvas) {
+                    ticketCanvases.set(r, canvas);
+                    ticketRasters.set(r, ESCPOSBuilder.canvasToRaster(canvas));
+                }
             } catch (e) {
                 logger.warn({ level: 'warn', message: `Ticket layout render failed, using text layout: ${e.message}` });
             }
@@ -384,26 +388,34 @@ class PrintService {
         // setImmediate so it never delays the print attempt itself.
         // Written next to config.json (see IMAGES_DIR above) — check that
         // folder to view a ticket without a printer connected.
-        setImmediate(() => {
+        // Runs AFTER the print has been handed to the spooler (see below), reusing
+        // the canvas already rendered above: the PNG encode + disk write is
+        // synchronous and used to run on the main thread right as the print was
+        // starting, delaying the ticket.
+        const writePreviewImages = () => setTimeout(() => {
             try {
-                if (data.receipts && Array.isArray(data.receipts)) {
-                    data.receipts.forEach(r => receiptImageGenerator.generate(r));
-                } else if (data.receiptId && data.items) {
-                    receiptImageGenerator.generate(data);
-                }
+                const list = data.receipts && Array.isArray(data.receipts)
+                    ? data.receipts
+                    : (data.receiptId && data.items ? [data] : []);
+                list.forEach((r) => {
+                    Promise.resolve(receiptImageGenerator.generate(r, ticketCanvases.get(r))).catch((e) => {
+                        logger.warn({ level: "warn", message: `Failed to generate full receipt image: ${e.message}` });
+                    });
+                });
             } catch (e) {
                 logger.warn({
                     level: "warn",
                     message: `Failed to generate full receipt image: ${e.message}`,
                 });
             }
-        });
+        }, 0);
 
         if (!printerName) {
             logger.warn({
                 level: "warn",
                 message: `No printer configured — ticket rendered to the debug images folder only, physical printing skipped.`,
             });
+            writePreviewImages();
             return { skipped: true, reason: "no-printer-configured" };
         }
 
@@ -419,6 +431,8 @@ class PrintService {
                 }
                 return last;
             });
+
+            writePreviewImages();
 
             // Emit print completed event
             if (wsHandler) {

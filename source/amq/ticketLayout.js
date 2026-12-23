@@ -288,9 +288,34 @@ async function renderTicketCanvas(receipt) {
         });
         computedTotal += Number(item.total || 0);
 
-        // Session date — only when this line carries one.
+        // Session date — only when this line carries one (suppressed for event
+        // lines; the slot text below already shows the date and time).
         if (item.sessionText) {
             add({ type: 'text', text: `Session Date: ${item.sessionText}`, size: 17, bold: true, x: PAD + BORDER }, lh(17));
+        }
+
+        // Event slot — slot name on its own bold line, then date · time on the
+        // next line. Both larger than the old "Session Date" note so the
+        // customer can read them at a glance.
+        if (item.slotText) {
+            // Split into at most two parts: "SlotName" and "Date · Time".
+            // formatSlotText joins them with ' · ', so split on the first ' · '
+            // that follows the slot name.
+            const dotIdx = item.slotText.indexOf(' \u00b7 ');
+            const slotName = dotIdx >= 0 ? item.slotText.slice(0, dotIdx) : item.slotText;
+            const slotWhen = dotIdx >= 0 ? item.slotText.slice(dotIdx + 3) : '';
+            y += 2;
+            const nameLines = wrap(slotName, 22, true, WIDTH - (PAD + BORDER) * 2 - 4);
+            nameLines.forEach((line) => {
+                add({ type: 'text', text: line, size: 22, bold: true, x: PAD + BORDER }, lh(22));
+            });
+            if (slotWhen) {
+                const whenLines = wrap(slotWhen, 20, false, WIDTH - (PAD + BORDER) * 2 - 4);
+                whenLines.forEach((line) => {
+                    add({ type: 'text', text: line, size: 20, bold: false, x: PAD + BORDER }, lh(20));
+                });
+            }
+            y += 2;
         }
 
         if (item._pictureImage) {
